@@ -11,6 +11,10 @@ const requestCounters = new Map();
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
+function toSafeInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
 function checkRateLimit(ip) {
   const now = Date.now();
   const windowStart = now - rateWindowMs;
@@ -102,6 +106,12 @@ async function requestFix({ model, code, parseError, previousFailure }) {
   }
 
   const parsed = JSON.parse(output);
+  const usage = {
+    inputTokens: toSafeInt(response.usage?.input_tokens),
+    outputTokens: toSafeInt(response.usage?.output_tokens),
+    totalTokens: toSafeInt(response.usage?.total_tokens),
+  };
+
   return {
     fixedCode: String(parsed.fixedCode ?? ''),
     changeSummary: String(parsed.changeSummary ?? ''),
@@ -109,6 +119,7 @@ async function requestFix({ model, code, parseError, previousFailure }) {
       typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
         ? parsed.confidence
         : 0,
+    usage,
   };
 }
 

@@ -19,12 +19,19 @@ const STORAGE_KEY = 'mermaid-renderer.source.v1';
 type MarkdownMode = 'fenced' | 'image-link';
 type FixTier = 'primary' | 'fallback';
 
+type AiUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+};
+
 type AiFix = {
   fixedCode: string;
   changeSummary: string;
   confidence: number;
   model: string;
   tier: FixTier;
+  usage: AiUsage;
 };
 
 type AiFixSuccessPayload = {
@@ -33,10 +40,19 @@ type AiFixSuccessPayload = {
   confidence: number;
   model: string;
   tier: FixTier;
+  usage: AiUsage;
 };
 
 type AiFixErrorPayload = {
   error: string;
+};
+
+type UsageSummary = {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  lastModel: string;
 };
 
 function encodeSourceToHash(source: string): string {
@@ -134,6 +150,10 @@ function toErrorMessage(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
 
+function formatTokens(count: number): string {
+  return new Intl.NumberFormat('en-US').format(count);
+}
+
 async function requestAiFix(params: {
   code: string;
   parseError: string;
@@ -206,6 +226,13 @@ function App() {
   const [isFixing, setIsFixing] = useState<boolean>(false);
   const [fixError, setFixError] = useState<string>('');
   const [proposedFix, setProposedFix] = useState<AiFix | null>(null);
+  const [usageSummary, setUsageSummary] = useState<UsageSummary>({
+    calls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    lastModel: '',
+  });
   const renderVersionRef = useRef<number>(0);
 
   useEffect(() => {
@@ -346,6 +373,13 @@ function App() {
         parseError: error,
         tier: 'primary',
       });
+      setUsageSummary((current) => ({
+        calls: current.calls + 1,
+        inputTokens: current.inputTokens + primaryFix.usage.inputTokens,
+        outputTokens: current.outputTokens + primaryFix.usage.outputTokens,
+        totalTokens: current.totalTokens + primaryFix.usage.totalTokens,
+        lastModel: primaryFix.model,
+      }));
 
       const primaryValidation = await validateFix(primaryFix.fixedCode);
       if (primaryValidation.ok) {
@@ -359,6 +393,13 @@ function App() {
         tier: 'fallback',
         previousFailure: primaryValidation.error,
       });
+      setUsageSummary((current) => ({
+        calls: current.calls + 1,
+        inputTokens: current.inputTokens + fallbackFix.usage.inputTokens,
+        outputTokens: current.outputTokens + fallbackFix.usage.outputTokens,
+        totalTokens: current.totalTokens + fallbackFix.usage.totalTokens,
+        lastModel: fallbackFix.model,
+      }));
 
       const fallbackValidation = await validateFix(fallbackFix.fixedCode);
       if (fallbackValidation.ok) {
@@ -389,6 +430,11 @@ function App() {
         <div className="toolbar-title">
           <h1>Mermaid Renderer</h1>
           <p>Live preview and export pipeline for Mermaid diagrams.</p>
+          <p className="usage-meta">
+            AI usage: {usageSummary.calls} call(s) | input {formatTokens(usageSummary.inputTokens)} | output{' '}
+            {formatTokens(usageSummary.outputTokens)} | total {formatTokens(usageSummary.totalTokens)}
+            {usageSummary.lastModel ? ` | last model ${usageSummary.lastModel}` : ''}
+          </p>
         </div>
 
         <div className="toolbar-controls">
@@ -470,6 +516,11 @@ function App() {
             <h3>AI Proposed Fix</h3>
             <p className="modal-meta">
               {proposedFix.tier} model: {proposedFix.model} | confidence: {proposedFix.confidence.toFixed(2)}
+            </p>
+            <p className="modal-meta">
+              Tokens: input {formatTokens(proposedFix.usage.inputTokens)} | output{' '}
+              {formatTokens(proposedFix.usage.outputTokens)} | total{' '}
+              {formatTokens(proposedFix.usage.totalTokens)}
             </p>
             <p className="modal-summary">{proposedFix.changeSummary}</p>
 

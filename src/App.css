@@ -28,6 +28,11 @@
   opacity: 0.8;
 }
 
+.toolbar-title .usage-meta {
+  font-size: 0.82rem;
+  color: #9ec7f5;
+}
+
 .toolbar-controls {
   display: flex;
   flex-wrap: wrap;
