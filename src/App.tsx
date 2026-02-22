@@ -17,6 +17,27 @@ const STARTER_DIAGRAM = `flowchart TD
 const STORAGE_KEY = 'mermaid-renderer.source.v1';
 
 type MarkdownMode = 'fenced' | 'image-link';
+type FixTier = 'primary' | 'fallback';
+
+type AiFix = {
+  fixedCode: string;
+  changeSummary: string;
+  confidence: number;
+  model: string;
+  tier: FixTier;
+};
+
+type AiFixSuccessPayload = {
+  fixedCode: string;
+  changeSummary: string;
+  confidence: number;
+  model: string;
+  tier: FixTier;
+};
+
+type AiFixErrorPayload = {
+  error: string;
+};
 
 function encodeSourceToHash(source: string): string {
   const encoded = compressToEncodedURIComponent(source);
@@ -109,6 +130,70 @@ async function svgToPngBlob(svgMarkup: string, scale: number): Promise<Blob> {
   }
 }
 
+function toErrorMessage(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+async function requestAiFix(params: {
+  code: string;
+  parseError: string;
+  tier: FixTier;
+  previousFailure?: string;
+}): Promise<AiFix> {
+  let response: Response;
+  try {
+    response = await fetch('/api/fix-mermaid', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(params),
+    });
+  } catch {
+    throw new Error('AI service is unreachable. Start the API server and retry.');
+  }
+
+  const rawText = await response.text();
+  let payload: AiFixSuccessPayload | AiFixErrorPayload | null = null;
+
+  if (rawText.trim()) {
+    try {
+      payload = JSON.parse(rawText) as AiFixSuccessPayload | AiFixErrorPayload;
+    } catch {
+      if (!response.ok) {
+        throw new Error(`AI fix request failed (${response.status}).`);
+      }
+      throw new Error('AI service returned an invalid response format.');
+    }
+  }
+
+  if (!response.ok) {
+    const error =
+      payload && 'error' in payload ? payload.error : `AI fix request failed (${response.status}).`;
+    throw new Error(error);
+  }
+
+  if (!payload) {
+    throw new Error('AI service returned an empty response.');
+  }
+
+  if ('error' in payload) {
+    throw new Error(payload.error);
+  }
+
+  return payload;
+}
+
+async function validateFix(candidateSource: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const validationId = `validation-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    await mermaid.render(validationId, candidateSource);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: toErrorMessage(err) };
+  }
+}
+
 function App() {
   const [source, setSource] = useState<string>(getInitialSource);
   const [svg, setSvg] = useState<string>('');
@@ -118,6 +203,9 @@ function App() {
   const [markdownMode, setMarkdownMode] = useState<MarkdownMode>('fenced');
   const [isExportingPng, setIsExportingPng] = useState<boolean>(false);
   const [shareMessage, setShareMessage] = useState<string>('');
+  const [isFixing, setIsFixing] = useState<boolean>(false);
+  const [fixError, setFixError] = useState<string>('');
+  const [proposedFix, setProposedFix] = useState<AiFix | null>(null);
   const renderVersionRef = useRef<number>(0);
 
   useEffect(() => {
@@ -147,8 +235,7 @@ function App() {
           return;
         }
 
-        const message = renderErr instanceof Error ? renderErr.message : String(renderErr);
-        setError(message);
+        setError(toErrorMessage(renderErr));
       } finally {
         if (nextVersion === renderVersionRef.current) {
           setIsRendering(false);
@@ -223,8 +310,7 @@ function App() {
       const blob = await svgToPngBlob(svg, pngScale);
       downloadBlob('diagram.png', blob);
     } catch (exportErr) {
-      const message = exportErr instanceof Error ? exportErr.message : String(exportErr);
-      setError(message);
+      setError(toErrorMessage(exportErr));
     } finally {
       setIsExportingPng(false);
     }
@@ -244,6 +330,57 @@ function App() {
     } catch {
       setShareMessage('Clipboard blocked');
     }
+  };
+
+  const handleFixWithAi = async (): Promise<void> => {
+    if (!error || isFixing) {
+      return;
+    }
+
+    setIsFixing(true);
+    setFixError('');
+
+    try {
+      const primaryFix = await requestAiFix({
+        code: source,
+        parseError: error,
+        tier: 'primary',
+      });
+
+      const primaryValidation = await validateFix(primaryFix.fixedCode);
+      if (primaryValidation.ok) {
+        setProposedFix(primaryFix);
+        return;
+      }
+
+      const fallbackFix = await requestAiFix({
+        code: source,
+        parseError: error,
+        tier: 'fallback',
+        previousFailure: primaryValidation.error,
+      });
+
+      const fallbackValidation = await validateFix(fallbackFix.fixedCode);
+      if (fallbackValidation.ok) {
+        setProposedFix(fallbackFix);
+        return;
+      }
+
+      setFixError('AI proposed fixes are still invalid Mermaid. Please edit manually or retry.');
+    } catch (fixErr) {
+      setFixError(toErrorMessage(fixErr));
+    } finally {
+      setIsFixing(false);
+    }
+  };
+
+  const handleApplyFix = (): void => {
+    if (!proposedFix) {
+      return;
+    }
+
+    setSource(proposedFix.fixedCode);
+    setProposedFix(null);
   };
 
   return (
@@ -312,10 +449,48 @@ function App() {
           <h2>Preview</h2>
           {shareMessage && <p className="status">{shareMessage}</p>}
           {isRendering && !error && <p className="status">Rendering...</p>}
-          {error && <pre className="error-block">{error}</pre>}
+          {error && (
+            <div className="error-actions">
+              <pre className="error-block">{error}</pre>
+              <div className="error-toolbar">
+                <button onClick={() => void handleFixWithAi()} disabled={isFixing}>
+                  {isFixing ? 'Fixing...' : 'Fix with AI'}
+                </button>
+                {fixError && <p className="status">{fixError}</p>}
+              </div>
+            </div>
+          )}
           {!error && <div className="preview-canvas" dangerouslySetInnerHTML={{ __html: svg }} />}
         </article>
       </section>
+
+      {proposedFix && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal" role="dialog" aria-modal="true" aria-label="AI fix proposal">
+            <h3>AI Proposed Fix</h3>
+            <p className="modal-meta">
+              {proposedFix.tier} model: {proposedFix.model} | confidence: {proposedFix.confidence.toFixed(2)}
+            </p>
+            <p className="modal-summary">{proposedFix.changeSummary}</p>
+
+            <div className="diff-grid">
+              <section>
+                <h4>Original</h4>
+                <pre>{source}</pre>
+              </section>
+              <section>
+                <h4>Fixed</h4>
+                <pre>{proposedFix.fixedCode}</pre>
+              </section>
+            </div>
+
+            <div className="modal-actions">
+              <button onClick={() => setProposedFix(null)}>Discard</button>
+              <button onClick={handleApplyFix}>Apply Fix</button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
